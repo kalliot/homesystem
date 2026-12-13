@@ -51,6 +51,10 @@ def publishAlarm(state, dev, description):
     except:
         print(datetime.utcnow(), "mqtt publish of error failed")
 
+def getCurrQuart():
+    now = int(time.time())
+    now = int(now / 900) * 900 # round timestamp to last quart
+    return datetime.utcfromtimestamp(now).strftime("%H%M")
 
 def relayState(state):
     global mqtt_broker
@@ -105,17 +109,22 @@ class Prices:
         for key, quart in enumerate(self.prices):
             print(key, quart.quartstr, quart.price, quart.avgprice)
 
-    def showFuturePrices(self):
-        now = int(time.time())
-        now = int(now / 900) * 900 # round timestamp to last quart
-        currQuart = datetime.utcfromtimestamp(now).strftime("%H%M")
-
+    # future prices until end of this day
+    def showFuture(self):
+        currQuart = getCurrQuart()
         print("currquart=", currQuart)
         for key, quart in enumerate(self.prices):
             if quart.quartstr > currQuart:
                 print(key, quart.rank, quart.quartstr, quart.price, quart.avgprice)
 
-
+    # get amount of future prices under certain rank
+    def cntFutureByRank(self, limit):
+        currQuart = getCurrQuart()
+        cnt = 0
+        for quart in self.prices:
+            if quart.quartstr > currQuart and quart.rank <= limit:
+                cnt += 1
+        return cnt
 
 class Electricity:
     def __init__(self, hysteresis, defaultConsumption):
@@ -159,9 +168,7 @@ class ElPrice:
         self.defaultRank = 10
 
     def setValues(self, sellprice, taxedprice, rank, day):
-        now = int(time.time())
-        now = int(now / 900) * 900 # round timestamp to last quart
-        current_quart = datetime.utcfromtimestamp(now).strftime("%Y%m%d%H%M")
+        current_quart = getCurrQuart()
         if current_quart != day:
             publishError("datetime", 1001, "current prices timestamp is not valid:" + day)
             print(datetime.utcnow(),"current prices timestamp is not valid", day, "vs", current_quart)
@@ -187,12 +194,13 @@ class ElPrice:
             self.errReported = False
 
 class heater:
-    def __init__(self, name, shellynumber, relay, power, demand):
+    def __init__(self, name, shellynumber, relay, power, demand, priority):
         self.shellynumber = shellynumber
         self.name = name
         self.relay = relay
         self.power = power
         self.demand = demand # how many seconds is needed to be on during the day.
+        self.priority = priority
         self.heated = 0      # how many seconds are heated, without interrupt.    
         self.changets = int(time.time())
         self.pendingTs = self.changets
@@ -200,6 +208,7 @@ class heater:
         self.pendingState = False # Is the state in pending: relay on / off
         self.faultstate = False
         self.changePending = False # are we waiting relay to change its state
+        self.neededRank = demand / 900 # heater should be put on, when pricerank is lower than this
 
     # changed is used when we receive a message from relay. NOT in anywhere else
     def _changed(self, newState):
@@ -211,6 +220,10 @@ class heater:
             publishAlarm(False, self.name, "relay " + self.name + " is OK.")
             self.changePending = False
 
+        # heating has been on, and now it was taken off
+        if self.state == True and newState == False:
+            self.heated += now - self.changets
+            print(datetime.utcnow(), self.name, "has been on", self.heated, "seconds")
         self.state = newState
         self.changets = now
 
@@ -239,13 +252,11 @@ class heater:
             'duration': now - self.changets,
             'state': newState
         }
-
         setrelaytopic = mqtt_broker.topic_prefix + "/relay/shelly" + str(self.shellynumber) + "/setstate"
         self.changePending = True
         self.pendingTs = now
         client.publish(setrelaytopic,json.dumps(relaymsg), qos=1, retain=True)
-        print(datetime.utcnow(),setrelaytopic,json.dumps(relaymsg))
-
+        print(datetime.utcnow(), setrelaytopic, json.dumps(relaymsg))
 
 
 class Heaters:
@@ -261,7 +272,6 @@ class Heaters:
                 publishError("relay", 3003, "remote relay " + relay.name + " is not alive.")
                 publishAlarm(True, relay.name, "relay " + relay.name + " is not alive.")
 
-
     def changedByNumber(self, number, state):
         for relay in self.relays:
             if relay.relay == number:
@@ -274,41 +284,48 @@ class Heaters:
             publishAlarm(state, relay.name, "Alarm reset.")
 
 
-    def getGetSmallestOnTime(self):
+    def getSmallestOnTime(self):
         smallestTime = 100
-        smallestName = self.relays[0].name
+        ret = self.relays[0]
 
         for relay in self.relays:
             percent = 100 * relay.heated / relay.demand
-            if percent < smallestTime:
+            if percent < smallestTime and relay.state == False:
                 smallestTime = percent
-                smallestName = relay.name
+                ret = relay
+        return ret
 
-        return smallestName        
-
-
-    def getGetBiggestOnTime(self):
+    def getBiggestOnTime(self):
         biggestTime = 0
-        biggestName = self.relays[0].name
+        ret = self.relays[0]
 
         for relay in self.relays:
             percent = 100 * relay.heated / relay.demand
-            if percent > biggestTime:
+            if percent > biggestTime and relay.state == True:
                 biggestTime = percent
-                biggestName = relay.name
+                ret = relay
+        return ret
 
-        return biggestName        
+    # stopHeating: starts one heater, which has been off
+    #              TODO: no electricity price check yet
+    def startHeating(self):
+        relay = getSmallestOnTime()
+        relay.change(True)
 
+    # stopHeating: stops one heater which has been on
+    def stopHeating(self):
+        relay = getBiggestOnTime()
+        relay.change(False)
 
 
 electricity = Electricity(200, -5000) 
-#currentPrice = ElPrice(20) 
 prices = Prices()
-livingroom = heater('olohuone',1, 2, 2000, 8 * 3600)
-lounge = heater('eteinen',1, 2, 1500, 8 * 3600)
-kitchen = heater('keittio',1, 2, 1500, 8 * 3600)
-boiler  = heater('varaaja',1,2,3000, 5 * 3600)
-heaters = Heaters([livingroom, lounge, kitchen, boiler])
+livingroom = heater('olohuone',1, 1, 2000, 8 * 3600, 1)
+lounge     = heater('eteinen', 1, 2, 1500, 8 * 3600, 1)
+kitchen    = heater('keittio', 1, 3, 1500, 8 * 3600, 1)
+boiler     = heater('varaaja', 1, 4, 3000, 5 * 3600, 1)
+heaters    = Heaters([livingroom, lounge, kitchen, boiler])
+
 
 def getJsonVar(source, name, defvalue):
     try:
@@ -335,7 +352,6 @@ def getJsonNumericVar(source, name, defvalue):
     return ret
 
 
-
 def processData(data):
     if not (data.get('id') is None):
         id = data['id']
@@ -351,7 +367,7 @@ def processData(data):
 
         elif id == "relay":
             contact = int(data['contact'])
-            # we come here atleast when somebody clics relay states from
+            # we come here atleast when somebody clicks relay states from
             # the relay buttons or from the cloud.
             heaters.changedByNumber(contact, data['state'])
 
@@ -415,7 +431,7 @@ while True:
         print(datetime.utcnow(), data)
 
     except Empty:
-        prices.showFuturePrices()
+        prices.showFuture()
 
     except:
         raise        
