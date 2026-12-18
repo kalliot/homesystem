@@ -15,6 +15,7 @@ from setup import *
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 disconnectedts = 0
+maxConsumption = -15000
 
 def publishError(category, code, description):
     now = int(time.time())
@@ -109,6 +110,13 @@ class Prices:
         for key, quart in enumerate(self.prices):
             print(key, quart.quartstr, quart.price, quart.avgprice)
 
+    def getCurrentRank(self):
+        currQuart = getCurrQuart()
+        for quart in self.prices:
+            if quart.quartstr == currQuart:
+                return quart.rank
+        return 96 # max number of quarts in a day
+
     # future prices until end of this day
     def showFuture(self):
         currQuart = getCurrQuart()
@@ -155,42 +163,6 @@ class Electricity:
         else:
             if self.errReported:
                 publishError("elconsumption", 3006, "elconsumption reader is OK.")
-            self.errReported = False
-
-
-class ElPrice:
-    def __init__(self, price):
-        self.errReported = False
-        self.receivedTs = int(time.time())
-        self.defaultPrice = price
-        self.sellprice = price
-        self.taxedprice = price
-        self.defaultRank = 10
-
-    def setValues(self, sellprice, taxedprice, rank, day):
-        current_quart = getCurrQuart()
-        if current_quart != day:
-            publishError("datetime", 1001, "current prices timestamp is not valid:" + day)
-            print(datetime.utcnow(),"current prices timestamp is not valid", day, "vs", current_quart)
-        else:
-            self.receivedTs = int(time.time())
-            self.sellprice = sellprice
-            self.taxedprice = taxedprice
-            self.rank = rank
-
-    def verify(self, now):
-        sampleDiff = now - self.receivedTs
-        if sampleDiff > 4000:
-            if self.errReported == False:
-                print("Electricity price is not received", sampleDiff, "seconds since last update.")
-                publishError("elprice", 3007, "background pricereader fault.")
-                self.sellprice = self.defaultPrice
-                self.taxedprice = self.defaultPrice
-                self.errReported = True
-                self.rank = self.defaultRank
-        else:
-            if self.errReported:
-                publishError("elprice", 3008, "background pricereader is OK.")
             self.errReported = False
 
 class heater:
@@ -284,32 +256,43 @@ class Heaters:
             publishAlarm(state, relay.name, "Alarm reset.")
 
 
-    def getSmallestOnTime(self):
+    def getSmallestOnTime(self, rank):
         smallestTime = 100
         ret = self.relays[0]
+        found = False
 
-        for relay in self.relays:
-            percent = 100 * relay.heated / relay.demand
-            if percent < smallestTime and relay.state == False:
-                smallestTime = percent
-                ret = relay
+        for prio in range(1,3): # always checks the smalles prio relays first, without comparing percent to others
+            for relay in self.relays:
+                if relay.prio == prio:
+                    percent = 100 * relay.heated / relay.demand
+                    if percent < smallestTime and relay.state == False and rank <= relay.neededRank:
+                        smallestTime = percent
+                        ret = relay
+                        found = True
+            if found: # break the prio loop
+                break
         return ret
 
     def getBiggestOnTime(self):
         biggestTime = 0
         ret = self.relays[0]
+        found = False
 
-        for relay in self.relays:
-            percent = 100 * relay.heated / relay.demand
-            if percent > biggestTime and relay.state == True:
-                biggestTime = percent
-                ret = relay
+        for prio in range(3,1): # checks biggest priorities first, when taking relays off
+            for relay in self.relays:
+                percent = 100 * relay.heated / relay.demand
+                if percent > biggestTime and relay.state == True:
+                    biggestTime = percent
+                    ret = relay
+                    found = True
+            if found:
+                break
         return ret
 
     # stopHeating: starts one heater, which has been off
     #              TODO: no electricity price check yet
-    def startHeating(self):
-        relay = getSmallestOnTime()
+    def startHeating(self, rank):
+        relay = getSmallestOnTime(rank)
         relay.change(True)
 
     # stopHeating: stops one heater which has been on
@@ -320,36 +303,11 @@ class Heaters:
 
 electricity = Electricity(200, -5000) 
 prices = Prices()
-livingroom = heater('olohuone',1, 1, 2000, 8 * 3600, 1)
-lounge     = heater('eteinen', 1, 2, 1500, 8 * 3600, 1)
-kitchen    = heater('keittio', 1, 3, 1500, 8 * 3600, 1)
+livingroom = heater('olohuone',1, 1, 2000, 8 * 3600, 2)
+lounge     = heater('eteinen', 1, 2, 1500, 8 * 3600, 2)
+kitchen    = heater('keittio', 1, 3, 1500, 8 * 3600, 2)
 boiler     = heater('varaaja', 1, 4, 3000, 5 * 3600, 1)
 heaters    = Heaters([livingroom, lounge, kitchen, boiler])
-
-
-def getJsonVar(source, name, defvalue):
-    try:
-        ret = source[name]
-    except:
-        print(datetime.utcnow(), "Warning: failed to read json variable", name)
-        publishError("json", 1002, "failed to read json variable:" + name)
-        return defvalue
-
-    if ret != defvalue:
-        print(datetime.utcnow(), "changed", name, "from", defvalue, "to", ret)
-    return ret
-
-def getJsonNumericVar(source, name, defvalue):
-    try:
-        ret = float(source[name])
-    except:
-        print(datetime.utcnow(), "Warning: failed to read json variable", name)
-        publishError("json", 1002, "failed to read json variable:" + name)
-        return defvalue
-
-    if ret != defvalue:
-        print(datetime.utcnow(), "changed", name, "from", defvalue, "to", ret)
-    return ret
 
 
 def processData(data):
@@ -358,12 +316,6 @@ def processData(data):
 
         if id == 'elprice':
             prices.addQuart(data)
-
-            #currentPrice.setValues(float(data['notax']), float(data['price']), data['rank'],data['day'])
-            #if data['pricestate'] == 'low':
-            #    print(datetime.utcnow(),"BOOST is active")
-            #else:
-            #    print(datetime.utcnow(),"BOOST is passive")
 
         elif id == "relay":
             contact = int(data['contact'])
@@ -374,6 +326,10 @@ def processData(data):
         elif id == "elproduction" and data['phase'] == 'all':
             electricity.setValues(int(data['power']), int(data['poweravg']), float(data['W15min']), int(data['seconds']), int(data['ts']))
 
+        if electricity.poweravg > maxConsumption:
+            heaters.startHeating(prices.getCurrentRank())
+        else: # TODO: should we have some hysteresis?
+            heaters.stopHeating()
 
 
 def on_message(client, userdata, message):
