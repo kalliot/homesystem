@@ -199,6 +199,21 @@ class heater:
         self.state = newState
         self.changets = now
 
+    def verify(self):
+        now = int(time.time())
+        pendingOnTime = now - self.pendingTs
+
+        if self.changePending and pendingOnTime > 120:
+            print(datetime.utcnow(), self.name, "faultstate is reseted")
+            self.changePending = False
+            self.faultstate = False
+            return
+
+        if self.changePending and pendingOnTime > 5:
+            print(datetime.utcnow(), self.name, "pendingstate has been on", pendingOnTime, "seconds")
+            self.faultstate = True
+
+
     def change(self, newState):
         if self.state == newState:
             return
@@ -235,21 +250,16 @@ class Heaters:
     def __init__(self, heaters):
         self.relays = heaters
 
-    def verify(self, now):
-        for relay in self.relays:
-            diff = now - relay.pendingTs
-            # todo: changePendings should be reseted in reconnect.
-            if relay.changePending and diff > 5: # normally relay replies in less than 20 milliseconds
-                print(datetime.utcnow(),'relay', relay.name, 'number',relay.relay ,'is not alive.','changediff is', diff)
-                publishError("relay", 3003, "remote relay " + relay.name + " is not alive.")
-                publishAlarm(True, relay.name, "relay " + relay.name + " is not alive.")
-
     def changedByNumber(self, number, state):
         for relay in self.relays:
             if relay.relay == number:
                 print(datetime.utcnow(), "received relay msg, setting", relay.name, "to", state)
                 relay._changed(state)
 
+
+    def verify(self):
+        for relay in self.relays:
+            relay.verify()
 
     def setAlarms(self, state):
         for relay in self.relays:
@@ -262,10 +272,12 @@ class Heaters:
         found = False
 
         for prio in range(1,3): # always checks the smalles prio relays first, without comparing percent to others
+            print(datetime.utcnow(), "checking priority", prio)
             for relay in self.relays:
-                if relay.prio == prio:
+                if relay.priority == prio:
                     percent = 100 * relay.heated / relay.demand
-                    if percent < smallestTime and relay.state == False and rank <= relay.neededRank:
+                    print(datetime.utcnow(), "checking", relay.name, "faultstate", relay.faultstate, "percent", percent)
+                    if percent < smallestTime and relay.state == False and rank <= relay.neededRank and relay.faultstate == False:
                         smallestTime = percent
                         ret = relay
                         found = True
@@ -279,12 +291,14 @@ class Heaters:
         found = False
 
         for prio in range(3,1): # checks biggest priorities first, when taking relays off
+            print(datetime.utcnow(), "checking priority", prio)
             for relay in self.relays:
-                percent = 100 * relay.heated / relay.demand
-                if percent > biggestTime and relay.state == True:
-                    biggestTime = percent
-                    ret = relay
-                    found = True
+                if relay.priority == prio:
+                    percent = 100 * relay.heated / relay.demand
+                    if percent > biggestTime and relay.state == True:
+                        biggestTime = percent
+                        ret = relay
+                        found = True
             if found:
                 break
         return ret
@@ -292,22 +306,31 @@ class Heaters:
     # stopHeating: starts one heater, which has been off
     #              TODO: no electricity price check yet
     def startHeating(self, rank):
-        relay = getSmallestOnTime(rank)
-        relay.change(True)
+        relay = self.getSmallestOnTime(rank)
+        if relay.power == 0:
+            print(datetime.utcnow(), "no heating turned on")
+        else:
+            print(datetime.utcnow(), "turning", relay.name, "on", "faultstate:", relay.faultstate)
+            relay.change(True)
 
     # stopHeating: stops one heater which has been on
     def stopHeating(self):
-        relay = getBiggestOnTime()
-        relay.change(False)
+        relay = self.getBiggestOnTime()
+        if relay.power == 0:
+            print(datetime.utcnow(), "no heating turned off")
+        else:
+            print(datetime.utcnow(), "turning", relay.name, "off")
+            relay.change(False)
 
 
 electricity = Electricity(200, -5000) 
 prices = Prices()
+dummy      = heater('tyhja',   1, 0, 0,    0,        10)
 livingroom = heater('olohuone',1, 1, 2000, 8 * 3600, 2)
 lounge     = heater('eteinen', 1, 2, 1500, 8 * 3600, 2)
 kitchen    = heater('keittio', 1, 3, 1500, 8 * 3600, 2)
 boiler     = heater('varaaja', 1, 4, 3000, 5 * 3600, 1)
-heaters    = Heaters([livingroom, lounge, kitchen, boiler])
+heaters    = Heaters([dummy, livingroom, lounge, kitchen, boiler])
 
 
 def processData(data):
@@ -316,6 +339,7 @@ def processData(data):
 
         if id == 'elprice':
             prices.addQuart(data)
+            return
 
         elif id == "relay":
             contact = int(data['contact'])
@@ -326,7 +350,7 @@ def processData(data):
         elif id == "elproduction" and data['phase'] == 'all':
             electricity.setValues(int(data['power']), int(data['poweravg']), float(data['W15min']), int(data['seconds']), int(data['ts']))
 
-        if electricity.poweravg > maxConsumption:
+        if electricity.avgconsumption > maxConsumption:
             heaters.startHeating(prices.getCurrentRank())
         else: # TODO: should we have some hysteresis?
             heaters.stopHeating()
@@ -342,6 +366,7 @@ def on_connect(client, userdata, flags, rc):
     if rc == 0:
         heaters.setAlarms(False)
         topics = [(mqtt_broker.topic_prefix + "/relay/+/shelly1/state", 0),
+                  (mqtt_broker.topic_prefix + "/phase/all/elproduction", 0),
                   (mqtt_broker.topic_prefix + "/elprice/#", 0)]
         client.subscribe(topics)
 
@@ -387,7 +412,7 @@ while True:
         print(datetime.utcnow(), data)
 
     except Empty:
-        prices.showFuture()
+        heaters.verify()
 
     except:
         raise        
