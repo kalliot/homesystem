@@ -296,6 +296,7 @@ class Heaters:
                 break
         return ret
 
+
     def getBiggestOnTime(self):
         biggestTime = 0
         ret = self.relays[0]
@@ -314,6 +315,14 @@ class Heaters:
                 print(datetime.utcnow(), "----> biggest found is", ret.name)
                 break
         return ret
+
+
+    def dropOverPriced(self, rank):
+        for relay in self.relays:
+            if relay.neededRank < rank:
+                relay.change(False)
+                time.sleep(0.04)
+
 
     def startHeating(self, rank):
         relay = self.getSmallestOnTime(rank)
@@ -334,7 +343,7 @@ class Heaters:
 
 electricity = Electricity(200, -5000) 
 prices = Prices()
-dummy      = heater('tyhja',   1, 0, 0,    0,        10)
+dummy      = heater('tyhja',   1, 0, 0,    0,       10)
 livingroom = heater('olohuone',1, 0, 2000, 8 * 3600, 2)
 lounge     = heater('eteinen', 1, 1, 1500, 8 * 3600, 2)
 kitchen    = heater('keittio', 1, 2, 1500, 8 * 3600, 2)
@@ -342,13 +351,20 @@ boiler     = heater('varaaja', 1, 3, 3000, 5 * 3600, 1)
 heaters    = Heaters([dummy, livingroom, lounge, kitchen, boiler])
 
 
-def processData(data):
+def processData(msg):
+    arr = msg.topic.split("/")
+    item = arr[2] # NOTE: this does not work, if basetopic has slashes.
+
+    data = json.loads(msg.payload)
     if not (data.get('id') is None):
         id = data['id']
 
         if id == 'elprice':
             prices.addQuart(data)
-            return
+            if item != 'currentquart': # we got a specifix price. these come in batches.
+                return
+            else:
+                heaters.dropOverPriced(prices.getCurrentRank())
 
         elif id == "relay":
             contact = int(data['contact'])
@@ -363,6 +379,9 @@ def processData(data):
 
         heaters.show(prices.getCurrentRank())
 
+        elreserve = electricity.avgconsumption - maxConsumption
+        print(datetime.utcnow(),"electricity reserve is", elreserve)
+
         if electricity.avgconsumption > maxConsumption:
             heaters.startHeating(prices.getCurrentRank())
         else: # TODO: should we have some hysteresis?
@@ -372,7 +391,7 @@ def processData(data):
 
 
 def on_message(client, userdata, message):
-    msgqueue.put(message.payload)
+    msgqueue.put(message)
 
 
 def on_connect(client, userdata, flags, rc):
@@ -413,10 +432,9 @@ client.loop_start()
 while True:
     try:
         data = msgqueue.get(block=True, timeout=15)
-        if data is None:
+        if data.payload is None:
             continue
-        msg = json.loads(data)
-        processData(msg)
+        processData(data)
 
     except KeyboardInterrupt:
         client.disconnect()
