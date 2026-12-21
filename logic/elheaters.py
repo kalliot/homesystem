@@ -67,7 +67,7 @@ def relayState(state):
         'contact': 0,
         'state': state
     }
-    setrelaytopic = mqtt_broker.topic_prefix + "/relay/shelly1/setstate"  # here shelly1 is the name given in shellys own setup
+    setrelaytopic = mqtt_broker.topic_prefix + "/relay/boilerroom/setstate"  # here shelly1 is the name given in shellys own setup
     client.publish(setrelaytopic,json.dumps(relaymsg), qos=0) # important: dont use retain flag.
 
 
@@ -104,7 +104,7 @@ class Prices:
                     print("updated quart", data['quart'])
                     return
         self.prices.append(newQuart)
-        print("appended quart", data['quart'])
+        #print("appended quart", data['quart'])
 
     def showPrices(self):
         for key, quart in enumerate(self.prices):
@@ -239,7 +239,7 @@ class heater:
             'duration': now - self.changets,
             'state': newState
         }
-        setrelaytopic = mqtt_broker.topic_prefix + "/relay/shelly" + str(self.shellynumber) + "/setstate"
+        setrelaytopic = mqtt_broker.topic_prefix + "/relay/boilerroom/setstate"
         self.changePending = True
         self.pendingTs = now
         client.publish(setrelaytopic,json.dumps(relaymsg), qos=1, retain=True)
@@ -250,9 +250,20 @@ class Heaters:
     def __init__(self, heaters):
         self.relays = heaters
 
+    def show(self, rank):
+        print("current rank=", rank)
+        print("-----------------------------")
+        for relay in self.relays:
+            if relay.heated > 0:
+                percentage = round(100 * relay.heated / relay.demand, 2)
+            else:
+                percentage = 0
+            print(relay.name, relay.power, relay.state, relay.neededRank, percentage)
+        print("-----------------------------")
+
     def changedByNumber(self, number, state):
         for relay in self.relays:
-            if relay.relay == number:
+            if relay.relay == number and relay.power != 0:
                 print(datetime.utcnow(), "received relay msg, setting", relay.name, "to", state)
                 relay._changed(state)
 
@@ -271,17 +282,17 @@ class Heaters:
         ret = self.relays[0]
         found = False
 
-        for prio in range(1,3): # always checks the smalles prio relays first, without comparing percent to others
-            print(datetime.utcnow(), "checking priority", prio)
+        for prio in range(1,3): # always checks the smallest prio relays first, without comparing percent to others
+            print(datetime.utcnow(), "checking priority", prio,"rank is", rank)
             for relay in self.relays:
                 if relay.priority == prio:
                     percent = 100 * relay.heated / relay.demand
-                    print(datetime.utcnow(), "checking", relay.name, "faultstate", relay.faultstate, "percent", percent)
                     if percent < smallestTime and relay.state == False and rank <= relay.neededRank and relay.faultstate == False:
                         smallestTime = percent
                         ret = relay
                         found = True
             if found: # break the prio loop
+                print(datetime.utcnow(), "----> smallest found is", ret.name)
                 break
         return ret
 
@@ -290,21 +301,20 @@ class Heaters:
         ret = self.relays[0]
         found = False
 
-        for prio in range(3,1): # checks biggest priorities first, when taking relays off
+        for prio in range(3,0,-1): # checks biggest priorities first, when taking relays off
             print(datetime.utcnow(), "checking priority", prio)
             for relay in self.relays:
                 if relay.priority == prio:
                     percent = 100 * relay.heated / relay.demand
-                    if percent > biggestTime and relay.state == True:
+                    if percent >= biggestTime and relay.state == True:
                         biggestTime = percent
                         ret = relay
                         found = True
             if found:
+                print(datetime.utcnow(), "----> biggest found is", ret.name)
                 break
         return ret
 
-    # stopHeating: starts one heater, which has been off
-    #              TODO: no electricity price check yet
     def startHeating(self, rank):
         relay = self.getSmallestOnTime(rank)
         if relay.power == 0:
@@ -313,7 +323,6 @@ class Heaters:
             print(datetime.utcnow(), "turning", relay.name, "on", "faultstate:", relay.faultstate)
             relay.change(True)
 
-    # stopHeating: stops one heater which has been on
     def stopHeating(self):
         relay = self.getBiggestOnTime()
         if relay.power == 0:
@@ -326,10 +335,10 @@ class Heaters:
 electricity = Electricity(200, -5000) 
 prices = Prices()
 dummy      = heater('tyhja',   1, 0, 0,    0,        10)
-livingroom = heater('olohuone',1, 1, 2000, 8 * 3600, 2)
-lounge     = heater('eteinen', 1, 2, 1500, 8 * 3600, 2)
-kitchen    = heater('keittio', 1, 3, 1500, 8 * 3600, 2)
-boiler     = heater('varaaja', 1, 4, 3000, 5 * 3600, 1)
+livingroom = heater('olohuone',1, 0, 2000, 8 * 3600, 2)
+lounge     = heater('eteinen', 1, 1, 1500, 8 * 3600, 2)
+kitchen    = heater('keittio', 1, 2, 1500, 8 * 3600, 2)
+boiler     = heater('varaaja', 1, 3, 3000, 5 * 3600, 1)
 heaters    = Heaters([dummy, livingroom, lounge, kitchen, boiler])
 
 
@@ -346,14 +355,20 @@ def processData(data):
             # we come here atleast when somebody clicks relay states from
             # the relay buttons or from the cloud.
             heaters.changedByNumber(contact, data['state'])
+            return
+
 
         elif id == "elproduction" and data['phase'] == 'all':
             electricity.setValues(int(data['power']), int(data['poweravg']), float(data['W15min']), int(data['seconds']), int(data['ts']))
 
+        heaters.show(prices.getCurrentRank())
+
         if electricity.avgconsumption > maxConsumption:
             heaters.startHeating(prices.getCurrentRank())
         else: # TODO: should we have some hysteresis?
+            print(datetime.utcnow(),"too much load, turning something off")
             heaters.stopHeating()
+
 
 
 def on_message(client, userdata, message):
@@ -365,7 +380,7 @@ def on_connect(client, userdata, flags, rc):
 
     if rc == 0:
         heaters.setAlarms(False)
-        topics = [(mqtt_broker.topic_prefix + "/relay/+/shelly1/state", 0),
+        topics = [(mqtt_broker.topic_prefix + "/relay/+/boilerroom/state", 0),
                   (mqtt_broker.topic_prefix + "/phase/all/elproduction", 0),
                   (mqtt_broker.topic_prefix + "/elprice/#", 0)]
         client.subscribe(topics)
