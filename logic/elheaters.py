@@ -16,6 +16,8 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 disconnectedts = 0
 maxConsumption = -15000
+hysteresis = 200
+lastAction = 0
 
 def publishError(category, code, description):
     now = int(time.time())
@@ -173,7 +175,7 @@ class heater:
         self.power = power
         self.demand = demand # how many seconds is needed to be on during the day.
         self.priority = priority
-        self.heated = 0      # how many seconds are heated, without interrupt.    
+        self.heated = 0      # how many seconds are heated, without interrupt.
         self.changets = int(time.time())
         self.pendingTs = self.changets
         self.state = False
@@ -181,6 +183,12 @@ class heater:
         self.faultstate = False
         self.changePending = False # are we waiting relay to change its state
         self.neededRank = demand / 900 # heater should be put on, when pricerank is lower than this
+
+        now = int(time.time())
+        daySeconds = int(now / 86400) * 86400 # seconds when day has just changed
+        secondsPassed = now - daySeconds
+        self.heated = int((demand / 86400) * secondsPassed)
+        print("secondsPassed=", secondsPassed,"heated start value=", self.heated)
 
     # changed is used when we receive a message from relay. NOT in anywhere else
     def _changed(self, newState):
@@ -198,6 +206,20 @@ class heater:
             print(datetime.utcnow(), self.name, "has been on", self.heated, "seconds")
         self.state = newState
         self.changets = now
+
+    # reset should be done just after the day has changed.
+    def reset(self):
+        self.change(False)
+        self.changets = int(time.time())
+        self.heated = 0
+
+    def refreshCounters(self):
+        if self.state == True:
+            now = int(time.time())
+            self.heated += now - self.changets
+        if self.heated == 0:
+            return 0
+        return int(100 * self.heated / self.demand)
 
     def verify(self):
         now = int(time.time())
@@ -255,7 +277,7 @@ class Heaters:
         print("-----------------------------")
         for relay in self.relays:
             if relay.heated > 0:
-                percentage = round(100 * relay.heated / relay.demand, 2)
+                percentage = int(100 * relay.heated / relay.demand)
             else:
                 percentage = 0
             print(relay.name, relay.power, relay.state, relay.neededRank, percentage)
@@ -272,9 +294,23 @@ class Heaters:
         for relay in self.relays:
             relay.verify()
 
+    def reset(self):
+        print(datetime.utcnow(), "resetting daily counters")
+        for relay in self.relays:
+            relay.reset()
+
     def setAlarms(self, state):
         for relay in self.relays:
             publishAlarm(state, relay.name, "Alarm reset.")
+
+    def refreshCounters(self):
+        amount = len(self.relays) -1
+        sum = 0
+        for relay in self.relays:
+            sum += relay.refreshCounters()
+        if sum == 0:
+            return 0
+        return int(sum / amount)
 
 
     def getSmallestOnTime(self, rank):
@@ -283,11 +319,10 @@ class Heaters:
         found = False
 
         for prio in range(1,3): # always checks the smallest prio relays first, without comparing percent to others
-            print(datetime.utcnow(), "checking priority", prio,"rank is", rank)
             for relay in self.relays:
                 if relay.priority == prio:
-                    percent = 100 * relay.heated / relay.demand
-                    if percent < smallestTime and relay.state == False and rank <= relay.neededRank and relay.faultstate == False:
+                    percent = int(100 * relay.heated / relay.demand)
+                    if percent < smallestTime and percent < 100 and relay.state == False and rank <= relay.neededRank and relay.faultstate == False:
                         smallestTime = percent
                         ret = relay
                         found = True
@@ -303,7 +338,6 @@ class Heaters:
         found = False
 
         for prio in range(3,0,-1): # checks biggest priorities first, when taking relays off
-            print(datetime.utcnow(), "checking priority", prio)
             for relay in self.relays:
                 if relay.priority == prio:
                     percent = 100 * relay.heated / relay.demand
@@ -319,24 +353,22 @@ class Heaters:
 
     def dropOverPriced(self, rank):
         for relay in self.relays:
-            if relay.neededRank < rank:
+            if relay.neededRank < rank and relay.state == True:
                 relay.change(False)
                 time.sleep(0.04)
 
 
-    def startHeating(self, rank):
+    def startHeating(self, rank, elreserve):
         relay = self.getSmallestOnTime(rank)
-        if relay.power == 0:
-            print(datetime.utcnow(), "no heating turned on")
-        else:
-            print(datetime.utcnow(), "turning", relay.name, "on", "faultstate:", relay.faultstate)
-            relay.change(True)
+        if relay.power != 0:
+            if relay.power < elreserve:
+                relay.change(True)
+            else:
+                print(datetime.utcnow(), "NOT turning", relay.name, "on because too big power", relay.power, "vs reserve:", elreserve )
 
     def stopHeating(self):
         relay = self.getBiggestOnTime()
-        if relay.power == 0:
-            print(datetime.utcnow(), "no heating turned off")
-        else:
+        if relay.power != 0:
             print(datetime.utcnow(), "turning", relay.name, "off")
             relay.change(False)
 
@@ -350,8 +382,21 @@ kitchen    = heater('keittio', 1, 2, 1500, 8 * 3600, 2)
 boiler     = heater('varaaja', 1, 3, 3000, 5 * 3600, 1)
 heaters    = Heaters([dummy, livingroom, lounge, kitchen, boiler])
 
+def balancer():
+    global maxConsumption, hysteresis
+
+    elreserve = electricity.avgconsumption - maxConsumption
+
+    if electricity.avgconsumption > maxConsumption:
+        heaters.startHeating(prices.getCurrentRank(), elreserve + hysteresis)
+    else:
+        print(datetime.utcnow(),"too much load, turning something off")
+        heaters.stopHeating()
+
 
 def processData(msg):
+    global lastAction
+
     arr = msg.topic.split("/")
     item = arr[2] # NOTE: this does not work, if basetopic has slashes.
 
@@ -361,10 +406,13 @@ def processData(msg):
 
         if id == 'elprice':
             prices.addQuart(data)
-            if item != 'currentquart': # we got a specifix price. these come in batches.
+            if item != 'currentquart': # we got a specific price. these come in batches.
                 return
             else:
-                heaters.dropOverPriced(prices.getCurrentRank())
+                if data['quart'] == '0000':
+                    heaters.reset()
+                else:
+                    heaters.dropOverPriced(prices.getCurrentRank()) # called after quart changes
 
         elif id == "relay":
             contact = int(data['contact'])
@@ -377,17 +425,12 @@ def processData(msg):
         elif id == "elproduction" and data['phase'] == 'all':
             electricity.setValues(int(data['power']), int(data['poweravg']), float(data['W15min']), int(data['seconds']), int(data['ts']))
 
-        heaters.show(prices.getCurrentRank())
-
-        elreserve = electricity.avgconsumption - maxConsumption
-        print(datetime.utcnow(),"electricity reserve is", elreserve)
-
-        if electricity.avgconsumption > maxConsumption:
-            heaters.startHeating(prices.getCurrentRank())
-        else: # TODO: should we have some hysteresis?
-            print(datetime.utcnow(),"too much load, turning something off")
-            heaters.stopHeating()
-
+      
+        now = int(time.time()) # prevent too many actions in tight interval to save relays
+        if (now - lastAction) > 5:
+            balancer()
+            heaters.show(prices.getCurrentRank())
+            lastAction = now
 
 
 def on_message(client, userdata, message):
@@ -412,7 +455,9 @@ def on_connect(client, userdata, flags, rc):
     disconnectedts = 0
 
 def on_disconnect(client, userdata, rc):
+    global disconnectedts
     print(datetime.utcnow(),"disconnected, rc=", rc)
+    disconnectedts = int(time.time())
 
 
 
@@ -431,7 +476,7 @@ client.loop_start()
 
 while True:
     try:
-        data = msgqueue.get(block=True, timeout=15)
+        data = msgqueue.get(block=True, timeout=150)
         if data.payload is None:
             continue
         processData(data)
@@ -444,8 +489,10 @@ while True:
         print(datetime.utcnow(), "json:", e)
         print(datetime.utcnow(), data)
 
-    except Empty:
+    except Empty: # timeout
+        heaters.refreshCounters()
+        balancer()
         heaters.verify()
 
     except:
-        raise        
+        raise
