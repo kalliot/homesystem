@@ -17,7 +17,9 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 disconnectedts = 0
 maxConsumption = -15000
 hysteresis = 200
-lastAction = 0
+lastAction = int(time.time())
+tzOffset = 7200
+relay1 = 'boilerroom'
 
 def publishError(category, code, description):
     now = int(time.time())
@@ -59,19 +61,6 @@ def getCurrQuart():
     now = int(now / 900) * 900 # round timestamp to last quart
     return datetime.utcfromtimestamp(now).strftime("%H%M")
 
-def relayState(state):
-    global mqtt_broker
-
-    now = int(time.time())
-    relaymsg = {
-        'id': 'relay',
-        'ts': now,
-        'contact': 0,
-        'state': state
-    }
-    setrelaytopic = mqtt_broker.topic_prefix + "/relay/boilerroom/setstate"  # here shelly1 is the name given in shellys own setup
-    client.publish(setrelaytopic,json.dumps(relaymsg), qos=0) # important: dont use retain flag.
-
 
 class PriceRec:
     def __init__(self):
@@ -103,10 +92,9 @@ class Prices:
             for key, quart in enumerate(self.prices):
                 if quart.quartstr == data['quart']:
                     self.prices[key] = newQuart
-                    print("updated quart", data['quart'])
+                    print(datetime.utcnow(),"updated quart", data['quart'])
                     return
         self.prices.append(newQuart)
-        #print("appended quart", data['quart'])
 
     def showPrices(self):
         for key, quart in enumerate(self.prices):
@@ -137,7 +125,7 @@ class Prices:
         return cnt
 
 class Electricity:
-    def __init__(self, hysteresis, defaultConsumption):
+    def __init__(self, defaultConsumption):
         self.errReported = False
         self.receivedTs = int(time.time())
         self.defConsumption = defaultConsumption
@@ -146,12 +134,12 @@ class Electricity:
         self.W15min = 0
         self.quart  = 0
 
-    def setValues(self, currentconsumption, avgconsumption, W15min, quart, ts):
+    def setValues(self, currentconsumption, avgconsumption, W15min, secquart, ts):
         self.receivedTs = ts
         self.currentconsumption = currentconsumption
         self.avgconsumption = avgconsumption
         self.W15min = W15min
-        self.quart  = quart
+        self.secquart  = secquart # how many seconds has passed is this quart
 
     def verify(self, now):
         sampleDiff = int(now - self.receivedTs)
@@ -168,9 +156,9 @@ class Electricity:
             self.errReported = False
 
 class heater:
-    def __init__(self, name, shellynumber, relay, power, demand, priority):
-        self.shellynumber = shellynumber
+    def __init__(self, name, relayname, relay, power, demand, priority):
         self.name = name
+        self.relayname = relayname
         self.relay = relay
         self.power = power
         self.demand = demand # how many seconds is needed to be on during the day.
@@ -184,11 +172,27 @@ class heater:
         self.changePending = False # are we waiting relay to change its state
         self.neededRank = demand / 900 # heater should be put on, when pricerank is lower than this
 
-        now = int(time.time())
-        daySeconds = int(now / 86400) * 86400 # seconds when day has just changed
-        secondsPassed = now - daySeconds
-        self.heated = int((demand / 86400) * secondsPassed)
-        print("secondsPassed=", secondsPassed,"heated start value=", self.heated)
+
+    def publishState(self, now):
+        msg = {
+            'id'         : 'heatstate',
+            'name'       : self.name,
+            'state'      : self.state,
+            'heated'     : int(100 * self.heated / self.demand),
+            'statetime'  : now - self.changets,
+            'ts'         : now
+        }
+        topic = mqtt_broker.topic_prefix + "/heatstate/" + self.name
+        client.publish(topic,json.dumps(msg), qos=0, retain=True)
+
+
+    def setInitialHeated(self):
+        if self.heated == 0:
+            now = int(time.time()) + tzOffset
+            daySeconds = int(now / 86400) * 86400 # seconds when day has just changed
+            secondsPassed = now - daySeconds
+            self.heated = int((self.demand / 86400) * secondsPassed)
+
 
     # changed is used when we receive a message from relay. NOT in anywhere else
     def _changed(self, newState):
@@ -204,13 +208,18 @@ class heater:
         if self.state == True and newState == False:
             self.heated += now - self.changets
             print(datetime.utcnow(), self.name, "has been on", self.heated, "seconds")
-        self.state = newState
-        self.changets = now
+
+        if self.state != newState:
+            self.state = newState
+            self.publishState(now)
+            self.changets = now
+
 
     # reset should be done just after the day has changed.
     def reset(self):
-        self.change(False)
-        self.changets = int(time.time())
+        if self.state:
+            self.change(False)
+            self.changets = int(time.time())
         self.heated = 0
 
     def refreshCounters(self):
@@ -261,7 +270,7 @@ class heater:
             'duration': now - self.changets,
             'state': newState
         }
-        setrelaytopic = mqtt_broker.topic_prefix + "/relay/boilerroom/setstate"
+        setrelaytopic = mqtt_broker.topic_prefix + "/relay/" + self.relayname + "/setstate"
         self.changePending = True
         self.pendingTs = now
         client.publish(setrelaytopic,json.dumps(relaymsg), qos=1, retain=True)
@@ -273,15 +282,41 @@ class Heaters:
         self.relays = heaters
 
     def show(self, rank):
-        print("current rank=", rank)
-        print("-----------------------------")
+        print(datetime.utcnow(),"current rank=", rank)
+        print(datetime.utcnow(),"-----------------------------")
         for relay in self.relays:
-            if relay.heated > 0:
-                percentage = int(100 * relay.heated / relay.demand)
-            else:
-                percentage = 0
-            print(relay.name, relay.power, relay.state, relay.neededRank, percentage)
-        print("-----------------------------")
+            if relay.power > 0:
+                if relay.heated > 0:
+                    percentage = int(100 * relay.heated / relay.demand)
+                else:
+                    percentage = 0
+                print(datetime.utcnow(),relay.name, relay.power, relay.state, relay.neededRank, percentage)
+                relay.publishState(int(time.time()))
+                time.sleep(0.05)
+        print(datetime.utcnow(),"-----------------------------")
+
+    def publishSetup(self):
+        retArr = []
+
+        for relay in self.relays:
+            if relay.power > 0:
+                retItem = {
+                    'name':  relay.name,
+                    'power': relay.power,
+                    'demand': int(relay.demand / 900),
+                    'priority': relay.priority
+                }
+                retArr.append(retItem)
+
+        setupMsg = {
+            'id'    : 'heaters',
+            'count' : len(self.relays) -1,
+            'ts'    : int(time.time()),
+            'items' : retArr
+        }
+        topic = mqtt_broker.topic_prefix + "/setup"
+        client.publish(topic,json.dumps(setupMsg), qos=0, retain=True)
+
 
     def changedByNumber(self, number, state):
         for relay in self.relays:
@@ -289,6 +324,10 @@ class Heaters:
                 print(datetime.utcnow(), "received relay msg, setting", relay.name, "to", state)
                 relay._changed(state)
 
+    def setInitialHeated(self):
+        for relay in self.relays:
+            if relay.power > 0:
+                relay.setInitialHeated()
 
     def verify(self):
         for relay in self.relays:
@@ -350,13 +389,20 @@ class Heaters:
                 break
         return ret
 
+    def dropHeatingCompleted(self):
+        ret = False
+
+        for relay in self.relays:
+            if relay.heated >= relay.demand and relay.state == True:
+                relay.change(False)
+                ret = True
+        return ret # True if at least one was dropped.
 
     def dropOverPriced(self, rank):
         for relay in self.relays:
             if relay.neededRank < rank and relay.state == True:
                 relay.change(False)
                 time.sleep(0.04)
-
 
     def startHeating(self, rank, elreserve):
         relay = self.getSmallestOnTime(rank)
@@ -373,32 +419,48 @@ class Heaters:
             relay.change(False)
 
 
-electricity = Electricity(200, -5000) 
+electricity = Electricity(-5000)
 prices = Prices()
-dummy      = heater('tyhja',   1, 0, 0,    0,       10)
-livingroom = heater('olohuone',1, 0, 2000, 8 * 3600, 2)
-lounge     = heater('eteinen', 1, 1, 1500, 8 * 3600, 2)
-kitchen    = heater('keittio', 1, 2, 1500, 8 * 3600, 2)
-boiler     = heater('varaaja', 1, 3, 3000, 5 * 3600, 1)
-heaters    = Heaters([dummy, livingroom, lounge, kitchen, boiler])
+heaters = Heaters([heater('tyhja',   relay1, 0, 0,    0,       10),
+                   heater('olohuone',relay1, 0, 2000, 8 * 3600, 2),
+                   heater('eteinen', relay1, 1, 1500, 8 * 3600, 2),
+                   heater('keittio', relay1, 2, 1500, 8 * 3600, 2),
+                   heater('varaaja', relay1, 3, 3000, 5 * 3600, 1)
+                  ])
+
 
 def balancer():
     global maxConsumption, hysteresis
 
-    elreserve = electricity.avgconsumption - maxConsumption
-
+    # TODO: Add here heater stop, which has been on over 30 minutes, and its percentage
+    #       is high, compared to others. If it is dropped, you can take its power
+    #       out from electricity.avgconsumption.
     if electricity.avgconsumption > maxConsumption:
+        elreserve = electricity.avgconsumption - maxConsumption
         heaters.startHeating(prices.getCurrentRank(), elreserve + hysteresis)
     else:
-        print(datetime.utcnow(),"too much load, turning something off")
-        heaters.stopHeating()
+        if heaters.dropHeatingCompleted() == False:
+            print(datetime.utcnow(),"too much load, turning something off")
+            heaters.stopHeating()
+        else:
+            print(datetime.utcnow(),"at least one heater was turned off, because fully heated.")
+
+def isNewDay():
+    now = int(time.time()) + tzOffset
+    dayBeginTs = int(now / 86400) * 86400
+
+    diff = now - dayBeginTs
+    print(datetime.utcnow(),"now this day is", diff, "seconds old")
+    if diff < 60:
+        return True
+    return False
 
 
 def processData(msg):
-    global lastAction
+    global lastAction, tzOffset
 
     arr = msg.topic.split("/")
-    item = arr[2] # NOTE: this does not work, if basetopic has slashes.
+    lastitem = arr[len(arr)-1] 
 
     data = json.loads(msg.payload)
     if not (data.get('id') is None):
@@ -406,10 +468,10 @@ def processData(msg):
 
         if id == 'elprice':
             prices.addQuart(data)
-            if item != 'currentquart': # we got a specific price. these come in batches.
+            if lastitem != 'currentquart': # we got a specific price. these come in batches.
                 return
             else:
-                if data['quart'] == '0000':
+                if isNewDay():
                     heaters.reset()
                 else:
                     heaters.dropOverPriced(prices.getCurrentRank()) # called after quart changes
@@ -424,6 +486,10 @@ def processData(msg):
 
         elif id == "elproduction" and data['phase'] == 'all':
             electricity.setValues(int(data['power']), int(data['poweravg']), float(data['W15min']), int(data['seconds']), int(data['ts']))
+
+        elif id == "tzoffset":
+            tzOffset = int(data['value'])
+            heaters.setInitialHeated()
 
       
         now = int(time.time()) # prevent too many actions in tight interval to save relays
@@ -442,11 +508,13 @@ def on_connect(client, userdata, flags, rc):
 
     if rc == 0:
         heaters.setAlarms(False)
-        topics = [(mqtt_broker.topic_prefix + "/relay/+/boilerroom/state", 0),
-                  (mqtt_broker.topic_prefix + "/phase/all/elproduction", 0),
-                  (mqtt_broker.topic_prefix + "/elprice/#", 0)]
+        topics = [(mqtt_broker.topic_prefix + "/tzoffset", 0),
+                  (mqtt_broker.topic_prefix + "/elprice/#", 0),
+                  (mqtt_broker.topic_prefix + "/relay/+/" + relay1 + "/state", 0),
+                  (mqtt_broker.topic_prefix + "/phase/all/elproduction", 0)]
         client.subscribe(topics)
 
+        heaters.publishSetup()
         if disconnectedts != 0:
             offlinetime = now - disconnectedts
             publishError("comm", 3030, "reconnected, offlinetime was " + str(offlinetime) + " sec")
@@ -472,7 +540,6 @@ client.on_disconnect = on_disconnect
 client.connect(mqtt_broker.address,port = mqtt_broker.port, keepalive=60) 
 print(datetime.utcnow(), "Start")
 client.loop_start()
-
 
 while True:
     try:
